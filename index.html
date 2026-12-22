@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<title>AI-Based Factory Production Scheduling Game</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background:#0f172a; color:#f8fafc; margin:0; padding:20px; }
+  h1 { margin:0 0 6px; font-size:22px; }
+  .sub { color:#94a3b8; font-size:13px; margin-bottom:16px; }
+  .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:#1e293b; padding:12px; border-radius:10px; margin-bottom:16px; }
+  select, button { padding:8px 12px; border-radius:6px; border:1px solid #334155; background:#0f172a; color:#f8fafc; cursor:pointer; }
+  button.primary { background:#2563eb; border-color:#2563eb; }
+  .kpis { display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:10px; margin-bottom:16px; }
+  .kpi { background:#1e293b; padding:12px; border-radius:10px; }
+  .kpi .label { font-size:12px; color:#94a3b8; }
+  .kpi .val { font-size:20px; font-weight:700; margin-top:4px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(180px, 1fr)); gap:10px; }
+  .machine { padding:12px; border-radius:10px; background:#1e293b; border-left:6px solid #f59e0b; font-size:13px; }
+  .Working { border-left-color:#22c55e; }
+  .Setup { border-left-color:#3b82f6; }
+  .Idle { border-left-color:#f59e0b; }
+  .Broken { border-left-color:#ef4444; }
+  .legend { display:flex; gap:16px; font-size:12px; color:#cbd5e1; margin-top:14px; }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; margin-right:6px; }
+</style>
+</head>
+<body>
+  <h1>AI-Based Factory Production Scheduling Game</h1>
+  <div class="sub">Nihad Nabiyev (26435004016) • BLM5026 Bilgisayar Oyunlarında Yapay Zeka • Doç. Dr. İzzet Fatih Şentürk</div>
+
+  <div class="controls">
+    <select id="scenario">
+      <option value="low">Düşük Yük (5 Makine, 30 İş)</option>
+      <option value="medium" selected>Orta Yük (10 Makine, 60 İş)</option>
+      <option value="high">Yüksek Yük (15 Makine, 100 İş)</option>
+    </select>
+    <select id="policy">
+      <option value="FIFO">FIFO</option>
+      <option value="EDD">EDD</option>
+      <option value="SPT">SPT</option>
+      <option value="PPO" selected>PPO Dispatch Ajanı</option>
+    </select>
+    <button class="primary" id="toggleBtn" onclick="toggleRun()">Başlat</button>
+    <button onclick="stepSim()">Tek Adım</button>
+    <button onclick="resetSim()">Sıfırla</button>
+    <select id="speed">
+      <option value="1">1x</option>
+      <option value="2">2x</option>
+      <option value="4" selected>4x</option>
+    </select>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="label">Makespan</div><div class="val" id="kMake">0.0 s</div></div>
+    <div class="kpi"><div class="label">Toplam Gecikme</div><div class="val" id="kTard">0.0 s</div></div>
+    <div class="kpi"><div class="label">Makine Kullanımı</div><div class="val" id="kUtil">%0.0</div></div>
+    <div class="kpi"><div class="label">Kurulum Süresi</div><div class="val" id="kSetup">0.0 s</div></div>
+    <div class="kpi"><div class="label">Tamamlanan / Toplam</div><div class="val" id="kDone">0 / 0</div></div>
+    <div class="kpi"><div class="label">Bileşik Ödül</div><div class="val" id="kRew">0.0</div></div>
+  </div>
+
+  <div class="grid" id="machines"></div>
+
+  <div class="legend">
+    <span><i class="dot" style="background:#22c55e"></i>Çalışıyor</span>
+    <span><i class="dot" style="background:#3b82f6"></i>Kurulumda</span>
+    <span><i class="dot" style="background:#f59e0b"></i>Boşta</span>
+    <span><i class="dot" style="background:#ef4444"></i>Arızalı</span>
+  </div>
+
+<script>
+let machines = [], jobs = [], t = 0, running = false, timer = null, reward = 0, prevTard = 0, mtbf = 250;
+function setupDist(a, b) { return (a === -1 || a === b) ? 0 : 1.2 + Math.abs(a - b) * 0.6; }
+
+function resetSim() {
+  running = false; document.getElementById('toggleBtn').textContent = 'Başlat';
+  if (timer) clearInterval(timer);
+  const sc = document.getElementById('scenario').value;
+  let mCount = 10, jCount = 60; mtbf = 250;
+  if (sc === 'low') { mCount = 5; jCount = 30; mtbf = 500; }
+  if (sc === 'high') { mCount = 15; jCount = 100; mtbf = 100; }
+  t = 0; reward = 0; prevTard = 0;
+  machines = Array.from({length: mCount}, (_, i) => ({id:i, name:`M-${i+1}`, state:'Idle', lastType:-1, job:null, setup:0, broken:0, busy:0, setupTotal:0, reason:'Beklemede'}));
+  jobs = Array.from({length: jCount}, (_, j) => {
+    const arr = Math.random() * (jCount * 0.45);
+    const proc = 3 + Math.random() * 8;
+    return {id:j+1, type:Math.floor(Math.random()*4), arr, proc, rem:proc, due:arr+proc+5+Math.random()*14, done:false, assigned:false, finish:-1};
+  });
+  render();
+}
+
+function selectJob(m) {
+  const valid = jobs.filter(j => !j.done && !j.assigned && j.arr <= t);
+  if (!valid.length) { m.reason = 'Uygun iş yok'; return null; }
+  const pol = document.getElementById('policy').value;
+  if (pol === 'FIFO') { valid.sort((a,b)=>a.arr-b.arr); m.reason=`FIFO: #${valid[0].id}`; return valid[0]; }
+  if (pol === 'EDD') { valid.sort((a,b)=>a.due-b.due); m.reason=`EDD: #${valid[0].id}`; return valid[0]; }
+  if (pol === 'SPT') { valid.sort((a,b)=>a.proc-b.proc); m.reason=`SPT: #${valid[0].id}`; return valid[0]; }
+  let best = valid[0], bestScore = -1e9;
+  for (const j of valid) {
+    const s = setupDist(m.lastType, j.type);
+    const tard = Math.max(0, t + s + j.rem - j.due);
+    const slack = j.due - t - j.rem;
+    const score = -0.5*tard - 0.3*s + 0.8*(j.proc/(j.proc+s+0.01)) - 0.15*slack;
+    if (score > bestScore) { bestScore = score; best = j; }
+  }
+  m.reason = `PPO: Skor=${bestScore.toFixed(2)} (#${best.id})`;
+  return best;
+}
+
+function stepSim() {
+  if (jobs.every(j => j.done)) { running = false; document.getElementById('toggleBtn').textContent = 'Başlat'; if(timer) clearInterval(timer); return; }
+  const dt = 0.5; t += dt; let setupD = 0, busyC = 0, idleC = 0;
+  for (const m of machines) {
+    if (m.state === 'Working' && Math.random() < dt / mtbf) { m.state = 'Broken'; m.broken = 2 + Math.random()*4; m.reason = 'Makine arızası'; }
+    if (m.state === 'Broken') { m.broken -= dt; if (m.broken <= 0) { m.state = m.job ? 'Working' : 'Idle'; m.reason = 'Onarıldı'; } continue; }
+    if (m.state === 'Idle') {
+      const j = selectJob(m);
+      if (j) {
+        j.assigned = true; m.job = j;
+        const s = setupDist(m.lastType, j.type);
+        if (s > 0) { m.state = 'Setup'; m.setup = s; } else m.state = 'Working';
+      } else idleC++;
+    } else if (m.state === 'Setup') {
+      m.setup -= dt; m.setupTotal += dt; setupD += dt;
+      if (m.setup <= 0) { m.state = 'Working'; m.lastType = m.job.type; }
+    } else if (m.state === 'Working') {
+      m.job.rem -= dt; m.busy += dt; busyC++;
+      if (m.job.rem <= 0) { m.job.rem = 0; m.job.done = true; m.job.finish = t; m.lastType = m.job.type; m.job = null; m.state = 'Idle'; }
+    }
+  }
+  const curTard = jobs.reduce((acc,j)=>acc + Math.max(0, (j.done?j.finish:t) - j.due), 0);
+  reward += -0.5*Math.max(0, curTard-prevTard) - 0.3*setupD + 0.8*(busyC/machines.length) - 0.2*(idleC/machines.length);
+  prevTard = curTard;
+  render();
+}
+
+function toggleRun() {
+  running = !running;
+  document.getElementById('toggleBtn').textContent = running ? 'Duraklat' : 'Başlat';
+  if (timer) clearInterval(timer);
+  if (running) {
+    const spd = Number(document.getElementById('speed').value);
+    timer = setInterval(stepSim, 200 / spd);
+  }
+}
+
+function render() {
+  const curTard = jobs.reduce((acc,j)=>acc + Math.max(0, (j.done?j.finish:t) - j.due), 0);
+  const busy = machines.reduce((a,m)=>a+m.busy,0);
+  const util = t > 0 ? (busy / (machines.length*t))*100 : 0;
+  const setupT = machines.reduce((a,m)=>a+m.setupTotal,0);
+  const doneC = jobs.filter(j=>j.done).length;
+  document.getElementById('kMake').textContent = `${t.toFixed(1)} s`;
+  document.getElementById('kTard').textContent = `${curTard.toFixed(1)} s`;
+  document.getElementById('kUtil').textContent = `%${util.toFixed(1)}`;
+  document.getElementById('kSetup').textContent = `${setupT.toFixed(1)} s`;
+  document.getElementById('kDone').textContent = `${doneC} / ${jobs.length}`;
+  document.getElementById('kRew').textContent = reward.toFixed(1);
+  document.getElementById('machines').innerHTML = machines.map(m=>`
+    <div class="machine ${m.state}">
+      <strong>${m.name}</strong> — ${m.state}<br>
+      <span style="color:#cbd5e1">${m.job ? `İş #${m.job.id} (${m.job.rem.toFixed(1)}s)` : 'Boşta'}</span><br>
+      <small style="color:#94a3b8">${m.reason}</small>
+    </div>`).join('');
+}
+
+document.getElementById('scenario').onchange = resetSim;
+document.getElementById('policy').onchange = resetSim;
+resetSim();
+</script>
+</body>
+</html>
