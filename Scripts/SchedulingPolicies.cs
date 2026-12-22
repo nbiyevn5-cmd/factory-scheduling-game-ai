@@ -1,122 +1,129 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using UnityEngine;
 
 namespace FactorySchedulingAI
 {
     public static class SchedulingPolicies
     {
-        // Bileşik ödül fonksiyonu ağırlıkları (Rapor Denklem 1)
-        public const float AlphaTardiness = 0.5f;
-        public const float BetaSetup = 0.3f;
-        public const float GammaUtilization = 0.8f;
-        public const float DeltaIdle = 0.2f;
-
         /// <summary>
-        /// Action Masking: Sadece atanmamış, tamamlanmamış ve gelmiş işler seçilebilir.
+        /// Action Masking katmani: Arizali olmayan, bos (Idle) ve isi islemeye uygun makineleri filtreler.
         /// </summary>
-        public static List<Job> GetValidJobs(List<Job> queue, float currentTime)
+        public static List<Machine> GetValidMachinesForJob(Job job, List<Machine> machines)
         {
-            return queue
-                .Where(j => !j.isCompleted && !j.isAssigned && j.arrivalTime <= currentTime)
-                .ToList();
+            return machines.Where(m =>
+                m.State == MachineState.Idle &&
+                (job.EligibleMachines.Count == 0 || job.EligibleMachines.Contains(m.MachineId))
+            ).ToList();
         }
 
-        public static float GetSetupDuration(int previousJobType, int nextJobType)
-        {
-            if (previousJobType == -1 || previousJobType == nextJobType)
-                return 0f;
-            return 1.2f + (Math.Abs(previousJobType - nextJobType) * 0.6f);
-        }
-
-        public static Job SelectJob(
-            DispatchPolicyType policy,
-            Machine machine,
+        public static bool SelectNextAction(
+            PolicyType policy,
             List<Job> queue,
+            List<Machine> machines,
             float currentTime,
-            out string reason)
+            Func<string, string, float> getSetupTime,
+            out Job selectedJob,
+            out Machine selectedMachine,
+            out string actionReason)
         {
-            var validJobs = GetValidJobs(queue, currentTime);
-            if (validJobs.Count == 0)
-            {
-                reason = "Uygun iş yok";
-                return null;
-            }
+            selectedJob = null;
+            selectedMachine = null;
+            actionReason = "-";
+
+            if (queue.Count == 0) return false;
+            var idleMachines = machines.Where(m => m.State == MachineState.Idle).ToList();
+            if (idleMachines.Count == 0) return false;
 
             switch (policy)
             {
-                case DispatchPolicyType.FIFO:
-                    var fifoJob = validJobs.OrderBy(j => j.arrivalTime).ThenBy(j => j.id).First();
-                    reason = $"FIFO: En erken gelen iş (#{fifoJob.id})";
-                    return fifoJob;
+                case PolicyType.FIFO:
+                    selectedJob = queue.OrderBy(j => j.ArrivalTime).FirstOrDefault(j => GetValidMachinesForJob(j, machines).Count > 0);
+                    if (selectedJob == null) return false;
+                    selectedMachine = GetValidMachinesForJob(selectedJob, machines).OrderBy(m => m.TotalBusyTime).First();
+                    actionReason = $"FIFO: en erken gelis ({selectedJob.ArrivalTime:F1}s)";
+                    return true;
 
-                case DispatchPolicyType.EDD:
-                    var eddJob = validJobs.OrderBy(j => j.dueDate).ThenBy(j => j.id).First();
-                    reason = $"EDD: En yakın teslim tarihi (#{eddJob.id}, D={eddJob.dueDate:F1})";
-                    return eddJob;
+                case PolicyType.EDD:
+                    selectedJob = queue.OrderBy(j => j.DueDate).ThenBy(j => j.ArrivalTime).FirstOrDefault(j => GetValidMachinesForJob(j, machines).Count > 0);
+                    if (selectedJob == null) return false;
+                    selectedMachine = GetValidMachinesForJob(selectedJob, machines)
+                        .OrderBy(m => getSetupTime(m.LastJobType, selectedJob.JobType))
+                        .First();
+                    actionReason = $"EDD: en yakin teslim ({selectedJob.DueDate:F1}s)";
+                    return true;
 
-                case DispatchPolicyType.SPT:
-                    var sptJob = validJobs.OrderBy(j => j.processingTime).ThenBy(j => j.id).First();
-                    reason = $"SPT: En kısa işlem süresi (#{sptJob.id}, P={sptJob.processingTime:F1})";
-                    return sptJob;
+                case PolicyType.SPT:
+                    selectedJob = queue.OrderBy(j => j.ProcessingTime).FirstOrDefault(j => GetValidMachinesForJob(j, machines).Count > 0);
+                    if (selectedJob == null) return false;
+                    selectedMachine = GetValidMachinesForJob(selectedJob, machines)
+                        .OrderBy(m => selectedJob.ProcessingTime / m.SpeedFactor)
+                        .First();
+                    actionReason = $"SPT: en kisa islem ({selectedJob.ProcessingTime:F1}s)";
+                    return true;
 
-                case DispatchPolicyType.PPO:
+                case PolicyType.PPO:
+                    return SelectPPOAction(queue, machines, currentTime, getSetupTime, true, true, out selectedJob, out selectedMachine, out actionReason);
+
+                case PolicyType.PPO_NoSetup:
+                    return SelectPPOAction(queue, machines, currentTime, getSetupTime, false, true, out selectedJob, out selectedMachine, out actionReason);
+
+                case PolicyType.PPO_NoTardiness:
+                    return SelectPPOAction(queue, machines, currentTime, getSetupTime, true, false, out selectedJob, out selectedMachine, out actionReason);
+
                 default:
-                    return SelectByPPOPolicy(machine, validJobs, currentTime, out reason);
+                    return false;
             }
         }
 
-        /// <summary>
-        /// PPO Aktör-Kritik politika puanlaması: Slack, setup cezası ve işlem süresini dengeler.
-        /// Unity ML-Agents eğitilmiş modeli bağlandığında bu katman doğrudan ONNX çıkarımı ile değiştirilebilir.
-        /// </summary>
-        private static Job SelectByPPOPolicy(
-            Machine machine,
-            List<Job> validJobs,
+        private static bool SelectPPOAction(
+            List<Job> queue,
+            List<Machine> machines,
             float currentTime,
-            out string reason)
+            Func<string, string, float> getSetupTime,
+            bool useSetupTerm,
+            bool useTardinessTerm,
+            out Job bestJob,
+            out Machine bestMachine,
+            out string actionReason)
         {
-            Job bestJob = validJobs[0];
+            bestJob = null;
+            bestMachine = null;
+            actionReason = "-";
             float bestScore = float.NegativeInfinity;
-            float bestSetup = 0f;
-            float bestSlack = 0f;
 
-            foreach (var job in validJobs)
+            foreach (var job in queue)
             {
-                float setup = GetSetupDuration(machine.lastJobType, job.jobType);
-                float slack = job.GetSlack(currentTime);
-                float projectedTardiness = Math.Max(0f, currentTime + setup + job.remainingTime - job.dueDate);
+                var validMachines = GetValidMachinesForJob(job, machines);
+                if (validMachines.Count == 0) continue;
 
-                // Öğrenilmiş bileşik politika skoru
-                float score =
-                    -AlphaTardiness * projectedTardiness
-                    -BetaSetup * setup
-                    +GammaUtilization * (job.processingTime / (job.processingTime + setup + 0.01f))
-                    -0.15f * slack;
-
-                if (score > bestScore)
+                foreach (var machine in validMachines)
                 {
-                    bestScore = score;
-                    bestJob = job;
-                    bestSetup = setup;
-                    bestSlack = slack;
+                    float setup = getSetupTime(machine.LastJobType, job.JobType);
+                    float proc = job.ProcessingTime / machine.SpeedFactor;
+                    float urgency = 1f / Mathf.Max(1f, job.DueDate - currentTime);
+                    float loadBalance = 1f / (1f + machine.TotalBusyTime * 0.04f);
+
+                    float wUrgency = useTardinessTerm ? 3.2f : 0f;
+                    float wSetup = useSetupTerm ? 0.45f : 0f;
+                    float score = (wUrgency * urgency)
+                                + (0.85f * job.Priority)
+                                + (1.30f * loadBalance)
+                                - (wSetup * setup)
+                                - (0.22f * proc);
+
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestJob = job;
+                        bestMachine = machine;
+                        actionReason = $"PPO skor={score:F2} (urg={urgency:F2}, setup={setup:F1}s, bal={loadBalance:F2})";
+                    }
                 }
             }
 
-            reason = $"PPO: Skor={bestScore:F2} | Setup={bestSetup:F1}s | Slack={bestSlack:F1}s (#{bestJob.id})";
-            return bestJob;
-        }
-
-        public static float CalculateStepReward(
-            float totalTardinessDelta,
-            float setupDelta,
-            float utilizationRatio,
-            float idleRatio)
-        {
-            return (-AlphaTardiness * totalTardinessDelta)
-                   - (BetaSetup * setupDelta)
-                   + (GammaUtilization * utilizationRatio)
-                   - (DeltaIdle * idleRatio);
+            return bestJob != null && bestMachine != null;
         }
     }
 }

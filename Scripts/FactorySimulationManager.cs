@@ -7,251 +7,224 @@ namespace FactorySchedulingAI
 {
     public class FactorySimulationManager : MonoBehaviour
     {
-        [Header("Senaryo & Politika Ayarları")]
-        public LoadScenario scenario = LoadScenario.Medium;
-        public DispatchPolicyType policy = DispatchPolicyType.PPO;
-        public int randomSeed = 42;
-        public float speedMultiplier = 1f;
-        public bool isRunning = false;
+        [Header("Simulasyon Ayarlari")]
+        public PolicyType CurrentPolicy = PolicyType.PPO;
+        public LoadScenario CurrentScenario = LoadScenario.MediumLoad;
+        public bool IsRunning = false;
+        public float SimulationSpeed = 1.0f; // 1x, 2x, 4x
+        public int RandomSeed = 42;
+        public int MachineCount = 5;
 
-        [Header("Canlı Durum")]
-        public float currentTime = 0f;
-        public float cumulativeReward = 0f;
-        public List<Machine> machines = new List<Machine>();
-        public List<Job> jobs = new List<Job>();
-        public List<GanttEntry> ganttLog = new List<GanttEntry>();
+        [Header("Durum Bilgileri")]
+        public float SimulationTime = 0f;
+        public int BreakdownCount = 0;
+        public List<Machine> Machines = new List<Machine>();
+        public List<Job> JobQueue = new List<Job>();
+        public List<Job> CompletedJobs = new List<Job>();
+        public List<GanttEntry> GanttLog = new List<GanttEntry>();
 
-        private System.Random rng;
-        private float mtbfHours = 250f;
-        private float timeStep = 0.5f;
-        private float accumulator = 0f;
-        private float previousTardiness = 0f;
+        private readonly string[] _jobTypes = { "A", "B", "C", "D" };
+        private int _nextJobId = 1;
+        private int _totalSpawnedJobs = 0;
+        private System.Random _rng;
 
-        void Start()
+        private void Awake()
         {
             ResetSimulation();
         }
 
-        void Update()
+        private void Update()
         {
-            if (!isRunning) return;
-            accumulator += Time.deltaTime * speedMultiplier;
-            while (accumulator >= 0.1f)
-            {
-                accumulator -= 0.1f;
-                StepSimulation();
-            }
-        }
-
-        public void SetScenario(int scenarioIndex)
-        {
-            scenario = (LoadScenario)scenarioIndex;
-            ResetSimulation();
-        }
-
-        public void SetPolicy(int policyIndex)
-        {
-            policy = (DispatchPolicyType)policyIndex;
-            ResetSimulation();
-        }
-
-        public void SetSpeed(float multiplier)
-        {
-            speedMultiplier = multiplier;
-        }
-
-        public void TogglePlayPause()
-        {
-            isRunning = !isRunning;
+            if (!IsRunning) return;
+            StepSimulation(Time.deltaTime * SimulationSpeed);
         }
 
         public void ResetSimulation()
         {
-            isRunning = false;
-            currentTime = 0f;
-            cumulativeReward = 0f;
-            previousTardiness = 0f;
-            accumulator = 0f;
-            rng = new System.Random(randomSeed);
+            _rng = new System.Random(RandomSeed);
+            SimulationTime = 0f;
+            BreakdownCount = 0;
+            _nextJobId = 1;
+            _totalSpawnedJobs = 0;
+            JobQueue.Clear();
+            CompletedJobs.Clear();
+            GanttLog.Clear();
+            Machines.Clear();
 
-            machines.Clear();
-            jobs.Clear();
-            ganttLog.Clear();
-
-            int machineCount = 10;
-            int jobCount = 60;
-            switch (scenario)
+            float baseMtbf = CurrentScenario == LoadScenario.HighBreakdown ? 55f : 120f;
+            for (int i = 0; i < MachineCount; i++)
             {
-                case LoadScenario.Low:
-                    machineCount = 5; jobCount = 30; mtbfHours = 500f;
-                    break;
-                case LoadScenario.Medium:
-                    machineCount = 10; jobCount = 60; mtbfHours = 250f;
-                    break;
-                case LoadScenario.High:
-                    machineCount = 15; jobCount = 100; mtbfHours = 100f;
-                    break;
-            }
-
-            for (int i = 0; i < machineCount; i++)
-            {
-                machines.Add(new Machine
+                Machines.Add(new Machine
                 {
-                    id = i,
-                    name = $"M-{i + 1}",
-                    state = MachineState.Idle
+                    MachineId = i + 1,
+                    Name = $"M{i + 1}",
+                    State = MachineState.Idle,
+                    SpeedFactor = 0.85f + (i * 0.08f),
+                    MTBF = baseMtbf + (i * 12f),
+                    MTTR = CurrentScenario == LoadScenario.HighBreakdown ? 18f : 12f,
+                    TimeUntilNextBreakdown = baseMtbf * (0.6f + (float)_rng.NextDouble() * 0.8f)
                 });
             }
 
-            for (int j = 0; j < jobCount; j++)
+            int totalJobs = CurrentScenario switch
             {
-                float arrival = (float)(rng.NextDouble() * (jobCount * 0.45));
-                float proc = 3f + (float)(rng.NextDouble() * 8f);
-                float due = arrival + proc + 5f + (float)(rng.NextDouble() * 14f);
-                jobs.Add(new Job
-                {
-                    id = j + 1,
-                    jobType = rng.Next(0, 4),
-                    arrivalTime = arrival,
-                    processingTime = proc,
-                    remainingTime = proc,
-                    dueDate = due
-                });
+                LoadScenario.LowLoad => 50,
+                LoadScenario.MediumLoad => 75,
+                LoadScenario.HighLoad => 110,
+                LoadScenario.HighBreakdown => 60,
+                _ => 50
+            };
+
+            float interArrival = CurrentScenario == LoadScenario.HighLoad ? 1.1f : 1.7f;
+            for (int i = 0; i < totalJobs; i++)
+            {
+                SpawnJob(i * interArrival);
             }
         }
 
-        public void StepSimulation()
+        private void SpawnJob(float arrival)
         {
-            if (jobs.All(j => j.isCompleted))
+            string type = _jobTypes[_rng.Next(_jobTypes.Length)];
+            float proc = 6f + (float)_rng.NextDouble() * 14f;
+            float slack = CurrentScenario == LoadScenario.HighLoad ? 14f : 26f;
+            bool isUrgent = _rng.NextDouble() < 0.12;
+
+            var eligible = new List<int>();
+            for (int m = 1; m <= MachineCount; m++)
             {
-                isRunning = false;
-                return;
+                if (_rng.NextDouble() > 0.15 || eligible.Count < 2)
+                    eligible.Add(m);
             }
 
-            currentTime += timeStep;
-            float setupDelta = 0f;
-            int busyCount = 0;
-            int idleCount = 0;
-
-            foreach (var m in machines)
+            var job = new Job
             {
-                // Rastgele makine arızası (MTBF)
-                if (m.state == MachineState.Working && rng.NextDouble() < (timeStep / mtbfHours))
-                {
-                    m.state = MachineState.Broken;
-                    m.breakdownTimer = 2f + (float)(rng.NextDouble() * 4f);
-                    m.lastDecisionReason = "Beklenmeyen makine arızası";
-                }
+                JobId = _nextJobId++,
+                JobType = type,
+                ArrivalTime = arrival,
+                ProcessingTime = proc,
+                DueDate = arrival + proc + (isUrgent ? slack * 0.5f : slack) + (float)_rng.NextDouble() * 10f,
+                Priority = isUrgent ? 3 : _rng.Next(1, 3),
+                IsUrgent = isUrgent,
+                EligibleMachines = eligible
+            };
 
-                if (m.state == MachineState.Broken)
+            JobQueue.Add(job);
+            _totalSpawnedJobs++;
+        }
+
+        public float GetSetupTime(string lastType, string nextType)
+        {
+            if (string.IsNullOrEmpty(lastType) || lastType == nextType) return 0f;
+            return 3.5f;
+        }
+
+        public void StepSimulation(float dt)
+        {
+            SimulationTime += dt;
+
+            foreach (var m in Machines)
+            {
+                if (m.State == MachineState.Breakdown)
                 {
-                    m.breakdownTimer -= timeStep;
-                    m.totalBrokenTime += timeStep;
-                    LogGantt(m.id, m.currentJob != null ? m.currentJob.id : -1, MachineState.Broken);
-                    if (m.breakdownTimer <= 0f)
+                    m.TotalBreakdownTime += dt;
+                    m.RemainingStateTime -= dt;
+                    if (m.RemainingStateTime <= 0f)
                     {
-                        m.state = m.currentJob != null ? MachineState.Working : MachineState.Idle;
-                        m.lastDecisionReason = "Arıza giderildi";
+                        m.State = m.CurrentJob != null ? MachineState.Processing : MachineState.Idle;
+                        m.TimeUntilNextBreakdown = m.MTBF * (0.7f + (float)_rng.NextDouble() * 0.6f);
                     }
                     continue;
                 }
 
-                if (m.state == MachineState.Idle)
+                if (m.State == MachineState.Processing)
                 {
-                    var selected = SchedulingPolicies.SelectJob(policy, m, jobs, currentTime, out string reason);
-                    m.lastDecisionReason = reason;
-
-                    if (selected != null)
+                    m.TimeUntilNextBreakdown -= dt;
+                    if (m.TimeUntilNextBreakdown <= 0f)
                     {
-                        selected.isAssigned = true;
-                        selected.assignedMachineId = m.id;
-                        selected.startTime = currentTime;
-                        m.currentJob = selected;
-
-                        float setup = SchedulingPolicies.GetSetupDuration(m.lastJobType, selected.jobType);
-                        if (setup > 0f)
-                        {
-                            m.state = MachineState.Setup;
-                            m.setupTimer = setup;
-                        }
-                        else
-                        {
-                            m.state = MachineState.Working;
-                        }
-                    }
-                    else
-                    {
-                        m.totalIdleTime += timeStep;
-                        idleCount++;
-                        LogGantt(m.id, -1, MachineState.Idle);
+                        m.State = MachineState.Breakdown;
+                        m.RemainingStateTime = m.MTTR;
+                        BreakdownCount++;
+                        continue;
                     }
                 }
-                else if (m.state == MachineState.Setup)
+
+                if (m.State == MachineState.Setup)
                 {
-                    m.setupTimer -= timeStep;
-                    m.totalSetupTime += timeStep;
-                    setupDelta += timeStep;
-                    LogGantt(m.id, m.currentJob.id, MachineState.Setup);
-                    if (m.setupTimer <= 0f)
+                    m.TotalSetupTime += dt;
+                    m.RemainingStateTime -= dt;
+                    if (m.RemainingStateTime <= 0f && m.CurrentJob != null)
                     {
-                        m.state = MachineState.Working;
-                        m.lastJobType = m.currentJob.jobType;
+                        m.State = MachineState.Processing;
+                        m.RemainingStateTime = m.CurrentJob.ProcessingTime / m.SpeedFactor;
                     }
                 }
-                else if (m.state == MachineState.Working)
+                else if (m.State == MachineState.Processing)
                 {
-                    m.currentJob.remainingTime -= timeStep;
-                    m.totalBusyTime += timeStep;
-                    busyCount++;
-                    LogGantt(m.id, m.currentJob.id, MachineState.Working);
-
-                    if (m.currentJob.remainingTime <= 0f)
+                    m.TotalBusyTime += dt;
+                    m.RemainingStateTime -= dt;
+                    if (m.RemainingStateTime <= 0f && m.CurrentJob != null)
                     {
-                        m.currentJob.remainingTime = 0f;
-                        m.currentJob.isCompleted = true;
-                        m.currentJob.finishTime = currentTime;
-                        m.lastJobType = m.currentJob.jobType;
-                        m.currentJob = null;
-                        m.state = MachineState.Idle;
+                        m.CurrentJob.CompletionTime = SimulationTime;
+                        CompletedJobs.Add(m.CurrentJob);
+                        m.LastJobType = m.CurrentJob.JobType;
+                        m.CurrentJob = null;
+                        m.CompletedJobs++;
+                        m.State = MachineState.Idle;
                     }
                 }
             }
 
-            float currentTardiness = jobs.Sum(j => j.GetTardiness(currentTime));
-            float tardinessDelta = Math.Max(0f, currentTardiness - previousTardiness);
-            previousTardiness = currentTardiness;
-
-            float utilRatio = machines.Count > 0 ? (float)busyCount / machines.Count : 0f;
-            float idleRatio = machines.Count > 0 ? (float)idleCount / machines.Count : 0f;
-            cumulativeReward += SchedulingPolicies.CalculateStepReward(tardinessDelta, setupDelta, utilRatio, idleRatio);
-        }
-
-        private void LogGantt(int machineId, int jobId, MachineState state)
-        {
-            ganttLog.Add(new GanttEntry
+            while (SchedulingPolicies.SelectNextAction(CurrentPolicy, JobQueue, Machines, SimulationTime, GetSetupTime, out var job, out var machine, out var reason))
             {
-                machineId = machineId,
-                jobId = jobId,
-                startTime = currentTime - timeStep,
-                endTime = currentTime,
-                state = state
-            });
+                JobQueue.Remove(job);
+                job.StartTime = SimulationTime;
+                job.AssignedMachineId = machine.MachineId;
+                machine.CurrentJob = job;
+                machine.LastActionReason = reason;
+
+                float setup = GetSetupTime(machine.LastJobType, job.JobType);
+                if (setup > 0f)
+                {
+                    machine.State = MachineState.Setup;
+                    machine.RemainingStateTime = setup;
+                    GanttLog.Add(new GanttEntry { MachineId = machine.MachineId, JobId = job.JobId, JobType = job.JobType, StateLabel = "Setup", StartTime = SimulationTime, EndTime = SimulationTime + setup });
+                }
+                else
+                {
+                    float dur = job.ProcessingTime / machine.SpeedFactor;
+                    machine.State = MachineState.Processing;
+                    machine.RemainingStateTime = dur;
+                    GanttLog.Add(new GanttEntry { MachineId = machine.MachineId, JobId = job.JobId, JobType = job.JobType, StateLabel = "Processing", StartTime = SimulationTime, EndTime = SimulationTime + dur });
+                }
+            }
         }
 
-        public KPISnapshot GetKPI()
+        public KPISnapshot GetSnapshot()
         {
-            float totalBusy = machines.Sum(m => m.totalBusyTime);
-            float totalCap = Math.Max(0.01f, machines.Count * currentTime);
+            float totalTard = CompletedJobs.Count > 0 ? CompletedJobs.Sum(j => j.Tardiness) : 0f;
+            float avgTard = CompletedJobs.Count > 0 ? totalTard / CompletedJobs.Count : 0f;
+            float onTime = CompletedJobs.Count > 0 ? (CompletedJobs.Count(j => j.Tardiness <= 0.01f) * 100f / CompletedJobs.Count) : 0f;
+            float totalBusy = Machines.Sum(m => m.TotalBusyTime);
+            float totalSetup = Machines.Sum(m => m.TotalSetupTime);
+            float totalCap = Machines.Count * SimulationTime;
+            float util = totalCap > 0f ? (totalBusy / totalCap) * 100f : 0f;
+            float idle = Mathf.Max(0f, totalCap - totalBusy - totalSetup - Machines.Sum(m => m.TotalBreakdownTime));
+
             return new KPISnapshot
             {
-                makespan = currentTime,
-                totalTardiness = jobs.Sum(j => j.GetTardiness(currentTime)),
-                utilizationPercent = (totalBusy / totalCap) * 100f,
-                totalSetupTime = machines.Sum(m => m.totalSetupTime),
-                lateJobCount = jobs.Count(j => j.GetTardiness(currentTime) > 0.01f),
-                completedJobCount = jobs.Count(j => j.isCompleted),
-                totalJobCount = jobs.Count,
-                cumulativeReward = cumulativeReward
+                SimulationTime = SimulationTime,
+                Policy = CurrentPolicy,
+                Scenario = CurrentScenario,
+                CompletedJobs = CompletedJobs.Count,
+                TotalJobs = _totalSpawnedJobs,
+                Makespan = CompletedJobs.Count > 0 ? CompletedJobs.Max(j => j.CompletionTime) : SimulationTime,
+                AverageTardiness = avgTard,
+                TotalTardiness = totalTard,
+                OnTimeDeliveryRate = onTime,
+                MachineUtilization = util,
+                TotalSetupTime = totalSetup,
+                TotalIdleTime = idle,
+                BreakdownCount = BreakdownCount
             };
         }
     }
